@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Passkey Demo</title>
+  </head>
+  <body>
+    <h1>Passkey Demo</h1>
+    <p>Create a passkey for a username, then sign in without passwords.</p>
+
+    <label for="username">Username</label>
+    <input id="username" type="text" autocomplete="username" />
+
+    <label for="displayName">Display name</label>
+    <input id="displayName" type="text" autocomplete="name" />
+
+    <div>
+      <button id="registerBtn" type="button">Create passkey</button>
+      <button id="loginBtn" type="button">Sign in with passkey</button>
+    </div>
+
+    <pre id="status">Waiting for action.</pre>
+
+    <p>Works best in a secure context. Localhost is allowed for development.</p>
+
+    <script>
+      const statusEl = document.getElementById("status");
+      const registerBtn = document.getElementById("registerBtn");
+      const loginBtn = document.getElementById("loginBtn");
+
+      const setStatus = (message) => {
+        statusEl.textContent = message;
+      };
+
+      const bufferToBase64url = (buffer) => {
+        const bytes = new Uint8Array(buffer);
+        let binary = "";
+        bytes.forEach((b) => {
+          binary += String.fromCharCode(b);
+        });
+        return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+      };
+
+      const base64urlToBuffer = (base64url) => {
+        const padding = "=".repeat((4 - (base64url.length % 4)) % 4);
+        const base64 = (base64url + padding).replace(/-/g, "+").replace(/_/g, "/");
+        const raw = atob(base64);
+        const buffer = new ArrayBuffer(raw.length);
+        const bytes = new Uint8Array(buffer);
+        for (let i = 0; i < raw.length; i++) {
+          bytes[i] = raw.charCodeAt(i);
+        }
+        return buffer;
+      };
+
+      const prepareCreationOptions = (options) => {
+        const publicKey = options.publicKey;
+        publicKey.challenge = base64urlToBuffer(publicKey.challenge);
+        publicKey.user.id = base64urlToBuffer(publicKey.user.id);
+        if (publicKey.excludeCredentials) {
+          publicKey.excludeCredentials = publicKey.excludeCredentials.map((cred) => ({
+            ...cred,
+            id: base64urlToBuffer(cred.id),
+          }));
+        }
+        return { publicKey };
+      };
+
+      const prepareRequestOptions = (options) => {
+        const publicKey = options.publicKey;
+        publicKey.challenge = base64urlToBuffer(publicKey.challenge);
+        if (publicKey.allowCredentials) {
+          publicKey.allowCredentials = publicKey.allowCredentials.map((cred) => ({
+            ...cred,
+            id: base64urlToBuffer(cred.id),
+          }));
+        }
+        return { publicKey };
+      };
+
+      const credentialToJSON = (credential) => {
+        const response = credential.response;
+        const clientExtensionResults = credential.getClientExtensionResults
+          ? credential.getClientExtensionResults()
+          : {};
+
+        if (credential.type === "public-key" && response.attestationObject) {
+          return {
+            id: credential.id,
+            rawId: bufferToBase64url(credential.rawId),
+            type: credential.type,
+            response: {
+              attestationObject: bufferToBase64url(response.attestationObject),
+              clientDataJSON: bufferToBase64url(response.clientDataJSON),
+            },
+            clientExtensionResults,
+          };
+        }
+
+        return {
+          id: credential.id,
+          rawId: bufferToBase64url(credential.rawId),
+          type: credential.type,
+          response: {
+            authenticatorData: bufferToBase64url(response.authenticatorData),
+            clientDataJSON: bufferToBase64url(response.clientDataJSON),
+            signature: bufferToBase64url(response.signature),
+            userHandle: response.userHandle ? bufferToBase64url(response.userHandle) : null,
+          },
+          clientExtensionResults,
+        };
+      };
+
+      const postJSON = async (url, body) => {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        if (!res.ok) {
+          const payload = await res.json().catch(() => ({}));
+          throw new Error(payload.error || "Request failed");
+        }
+        return res.json();
+      };
+
+      const ensureSupport = () => {
+        if (!window.PublicKeyCredential) {
+          throw new Error("WebAuthn is not supported in this browser.");
+        }
+      };
+
+      registerBtn.addEventListener("click", async () => {
+        try {
+          ensureSupport();
+          const username = document.getElementById("username").value.trim();
+          const displayName = document.getElementById("displayName").value.trim();
+          if (!username) {
+            setStatus("Please enter a username to register.");
+            return;
+          }
+
+          setStatus("Requesting registration options...");
+          const options = await postJSON("/webauthn/register/start", {
+            username,
+            displayName,
+          });
+
+          const credential = await navigator.credentials.create(prepareCreationOptions(options));
+          const payload = credentialToJSON(credential);
+
+          setStatus("Verifying passkey...");
+          await postJSON("/webauthn/register/finish", payload);
+          setStatus("Passkey created. You can sign in now.");
+        } catch (err) {
+          setStatus(err.message || "Registration failed");
+        }
+      });
+
+      loginBtn.addEventListener("click", async () => {
+        try {
+          ensureSupport();
+          setStatus("Requesting sign-in options...");
+          const options = await postJSON("/webauthn/login/start");
+
+          const credential = await navigator.credentials.get(prepareRequestOptions(options));
+          const payload = credentialToJSON(credential);
+
+          setStatus("Verifying passkey...");
+          const result = await postJSON("/webauthn/login/finish", payload);
+          setStatus(`Signed in as ${result.username}.`);
+        } catch (err) {
+          setStatus(err.message || "Login failed");
+        }
+      });
+    </script>
+  </body>
+</html>
